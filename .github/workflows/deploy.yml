@@ -1,0 +1,169 @@
+name: Deploy SillyTavern Fork
+permissions:
+  contents: write  # 允许自动同步后 push
+  packages: write
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      sync_upstream:
+        description: '构建前同步 upstream/main'
+        type: boolean
+        default: true
+      sync_mode:
+        description: '同步模式: merge 或 rebase (默认 merge, rebase 可能重写历史)'
+        required: false
+        default: 'merge'
+      deploy:
+        description: '是否执行部署 (关闭仅进行同步)'
+        type: boolean
+        default: true
+      sync_only:
+        description: '只做同步并推送(含打一个 timestamp tag)，不构建镜像'
+        type: boolean
+        default: false
+  schedule:
+    - cron: '0 3 * * *'  # 每天 03:00 自动同步 + 部署
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      NODE_OPTIONS: --max_old_space_size=4096
+      IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/sillytavern-fork
+      DEPLOY_ENABLED: ${{ (github.event_name == 'workflow_dispatch' && (inputs.deploy == false || inputs.sync_only)) && 'false' || 'true' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # 新增自动同步上游逻辑（可通过 workflow_dispatch inputs 或 仓库变量 vars.SYNC_UPSTREAM 控制）
+      - name: Auto sync upstream (保持你的小改动)
+        if: ${{ inputs.sync_only || (github.event_name == 'workflow_dispatch' && inputs.sync_upstream) || (github.event_name != 'workflow_dispatch' && vars.SYNC_UPSTREAM == 'true') || github.event_name == 'schedule' }}
+        env:
+          SYNC_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.sync_mode || 'merge' }}
+        run: |
+          set -e
+          echo "[sync] start, mode=${SYNC_MODE}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git remote get-url upstream >/dev/null 2>&1; then
+            git remote add upstream https://github.com/SillyTavern/SillyTavern.git
+          fi
+          git fetch origin main --quiet || true
+          git fetch upstream main --quiet
+          echo "[sync] fetched upstream/main"
+          if [ "${SYNC_MODE}" = "rebase" ]; then
+            if ! git rebase upstream/main; then
+              echo "::error::Rebase 冲突，请本地解决：scripts/update-upstream.sh 然后 push"
+              git rebase --abort || true
+              exit 1
+            fi
+          else
+            # merge 模式：不重写历史，推荐
+            if ! git merge --no-edit upstream/main; then
+              echo "::error::Merge 冲突，请本地解决后再推送"
+              exit 1
+            fi
+          fi
+          # 判断是否有实际更新（与 origin/main 比较）
+          if git diff --quiet origin/main; then
+            echo "[sync] 无需推送 (已最新)"
+          else
+            echo "[sync] 推送更新到 origin/main"
+            git push origin HEAD:main
+          fi
+          echo "[sync] 完成"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.sync_only }}" = "true" ]; then
+            TS_TAG=manual-sync-$(date +%Y%m%d-%H%M%S)
+            echo "[sync] 打 tag: $TS_TAG"
+            git tag "$TS_TAG"
+            git push origin "$TS_TAG"
+          fi
+
+      - name: (可选) 同步 upstream (旧方式 - 保留以兼容变量触发)
+        if: ${{ false }}  # 已被上面 Auto sync upstream 取代，保留结构不执行
+        run: |
+          echo "已由 Auto sync upstream 替代"
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+
+      - name: Install deps
+        if: ${{ env.DEPLOY_ENABLED == 'true' }}
+        run: |
+            if [ -f package-lock.json ]; then npm ci; elif [ -f pnpm-lock.yaml ]; then npm i -g pnpm && pnpm i --frozen-lockfile; else npm i; fi
+
+      - name: (可选) Build
+        if: ${{ env.DEPLOY_ENABLED == 'true' && hashFiles('package.json') != '' }}
+        run: |
+          if grep -q "\"build\":" package.json 2>/dev/null; then npm run build || echo "跳过 build"; fi
+
+      - name: Docker meta
+        if: ${{ env.DEPLOY_ENABLED == 'true' }}
+        id: meta
+        run: |
+          SHORT_SHA=$(echo "${GITHUB_SHA}" | cut -c1-7)
+          echo "SHORT_SHA=${SHORT_SHA}" >> $GITHUB_OUTPUT
+          echo "将生成标签: latest 与 sha-${SHORT_SHA}"
+
+      - name: Login GHCR
+        if: ${{ env.DEPLOY_ENABLED == 'true' }}
+        run: echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build & Push image
+        if: ${{ env.DEPLOY_ENABLED == 'true' }}
+        run: |
+          docker build -t $IMAGE_NAME:latest -t $IMAGE_NAME:sha-${{ steps.meta.outputs.SHORT_SHA }} .
+          docker push $IMAGE_NAME:latest
+          docker push $IMAGE_NAME:sha-${{ steps.meta.outputs.SHORT_SHA }}
+
+      - name: Setup SSH key
+        if: ${{ env.DEPLOY_ENABLED == 'true' }}
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.SSH_KEY }}
+
+      - name: Validate deploy secrets
+        if: ${{ env.DEPLOY_ENABLED == 'true' }}
+        run: |
+          set -e
+          [ -n "${{ secrets.DEPLOY_HOST }}" ] || { echo "缺少 DEPLOY_HOST"; exit 1; }
+          [ -n "${{ secrets.DEPLOY_USER }}" ] || { echo "缺少 DEPLOY_USER"; exit 1; }
+          echo "Secrets OK"
+
+      - name: Remote deploy (docker compose pull & up)
+        if: ${{ env.DEPLOY_ENABLED == 'true' }}
+        env:
+          SSH_PORT: ${{ secrets.SSH_PORT || '22' }}
+        run: |
+          ssh -p "$SSH_PORT" -o StrictHostKeyChecking=no ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }} '\
+            set -e
+            echo "[remote] pulling image $IMAGE_NAME:latest"
+            docker pull "'"$IMAGE_NAME"'":latest
+            if [ ! -f /opt/sillytavern/docker-compose.yml ]; then
+              echo "WARNING: /opt/sillytavern/docker-compose.yml 不存在，需手动放置（可用仓库中的示例文件）"
+              exit 1
+            fi
+            docker compose -f /opt/sillytavern/docker-compose.yml up -d
+            echo "[remote] deployed"
+          '
+
+      - name: Post info
+        if: ${{ env.DEPLOY_ENABLED == 'true' || inputs.sync_only }}
+        run: |
+          echo "镜像: $IMAGE_NAME:latest"
+          echo "回滚示例: docker compose pull && docker run --rm $IMAGE_NAME:sha-${{ steps.meta.outputs.SHORT_SHA }} node -v"
+          echo "如果只想同步不上线，可用 dispatch 输入 deploy=false"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.sync_only }}" = "true" ]; then
+            echo "执行模式: 仅同步 + 打标签 (无镜像构建)"
+          fi

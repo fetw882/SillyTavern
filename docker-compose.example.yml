@@ -1,0 +1,15 @@
+version: "3.8"
+services:
+  sillytavern:
+    image: ghcr.io/你的GitHub用户名/sillytavern-fork:latest
+    container_name: sillytavern
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      NODE_ENV: production
+    # 挂载数据卷（根据你的 dataRoot）
+    volumes:
+      - /opt/sillytavern/data:/app/data
+    # 如需自定义启动命令:
+    # command: ["node","server.js","--some-arg"]
