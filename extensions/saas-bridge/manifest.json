@@ -1,0 +1,12 @@
+{
+  "display_name": "SaaS Bridge",
+  "loading_order": 50,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "",
+  "author": "SaaS Team",
+  "version": "1.0.0",
+  "homePage": "http://localhost:5500",
+  "description": "Multi-tenant SaaS integration for SillyTavern with user isolation, subscription management, and cloud sync."
+}
